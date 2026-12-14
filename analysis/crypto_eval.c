@@ -1,8 +1,18 @@
+#define _POSIX_C_SOURCE 200809L      /* mkdir() khi bien dich voi -std=c99 (khong anh huong Windows) */
 #include "crypto_eval.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include <math.h>
 #include <time.h>
+#if defined(_WIN32)
+#  include <direct.h>
+#  define EVAL_MKDIR(d) _mkdir(d)
+#else
+#  include <sys/stat.h>
+#  include <sys/types.h>
+#  define EVAL_MKDIR(d) mkdir((d), 0755)
+#endif
 
 /* API cong khai cua nhom */
 #include "dragon.h"          /* Dragon_Ctx, dragon_init_ctx, dragon_generate_keystream */
@@ -10,58 +20,61 @@
 #include "dragon_f.h"        /* dragon_F                                               */
 #include "dragon_cipher.h"   /* dragon_xcrypt_buffer                                   */
 
-/* Ham F: a,b,c,d,e,f nam trong mang A[0..5] */
-static void team_F(uint32_t A[6])
-{
-    dragon_F(&A[0], &A[1], &A[2], &A[3], &A[4], &A[5]);
-}
+/* ====================================================================
+ * 1. CAC HAM NHO GOI THANG VAO CODE CUA NHOM
+ *    Cac ham nho ben duoi goi truc tiep dragon_init_ctx, init_key va
+ *    dragon_generate_keystream; dragon_F va dragon_xcrypt_buffer duoc goi thang
+ *    tai noi can dung.
+ * ================================================================== */
+
+/* Tham so n cua init_key (xem dragon_init.c): n = 1 -> 128 bit, n = 0 -> 256 bit */
+#define INIT_KEY_MODE_128 1
+#define INIT_KEY_MODE_256 0
 
 /* Bo dem M cua nhom: M_H = nua CAO 32 bit, M_L = nua THAP 32 bit
  * (khop cach dragon_generate_keystream dung: e = B30 ^ M_H, f = B31 ^ M_L) */
-static uint64_t team_M(const Dragon_Ctx *c)
+static uint64_t eval_M(const Dragon_Ctx *c)
 {
     return ((uint64_t)c->M_H << 32) | (uint64_t)c->M_L;
 }
 
-/* Khoi tao tu key/iv (mang tu 32 bit: 4 tu cho 128-bit, 8 tu cho 256-bit).
- * Cach goi init_key: n = 1 -> 128 bit, n = 0 -> 256 bit. */
-static void team_init(int kind, const uint32_t *key, const uint32_t *iv, Dragon_Ctx *out)
+/* Khoi tao W bang init_key tu key/iv (mang tu 32 bit: 4 tu cho 128-bit, 8 tu cho 256-bit) */
+static void khoi_tao_ctx(int kind, const uint32_t *key, const uint32_t *iv, Dragon_Ctx *W)
 {
     Dragon_Ctx k, v;
     int nw = (kind == EVAL_KIND_128) ? 4 : 8;
-    dragon_init_ctx(&k); dragon_init_ctx(&v); dragon_init_ctx(out);
+    dragon_init_ctx(&k); dragon_init_ctx(&v); dragon_init_ctx(W);
     memcpy(k.B, key, (size_t)nw * sizeof(uint32_t));
     memcpy(v.B, iv,  (size_t)nw * sizeof(uint32_t));
-    init_key(&k, &v, out, kind == EVAL_KIND_128 ? 1 : 0);
+    init_key(&k, &v, W, kind == EVAL_KIND_128 ? INIT_KEY_MODE_128 : INIT_KEY_MODE_256);
 }
 
-/* Mot nhip keystream 64 bit = a' || e' */
-static void team_next(Dragon_Ctx *c, uint64_t *z)
+/* Mot nhip keystream 64 bit = a' || e' (dragon_generate_keystream tra ve hai tu 32 bit) */
+static void lay_nhip_keystream(Dragon_Ctx *c, uint64_t *z)
 {
     uint32_t w1, w2;
     dragon_generate_keystream(c, &w1, &w2);
     *z = ((uint64_t)w1 << 32) | (uint64_t)w2;
 }
 
-/* Ma hoa/giai ma mot vung nho bang ham muc cao nhat cua nhom.
- * key/iv la mang BYTE (16 hoac 32 byte, thu tu y het chuoi hex). Tra ve 0 neu thanh cong. */
-static int team_crypt(int kind, const uint8_t *key, const uint8_t *iv,
-                      const uint8_t *in, uint8_t *out, size_t n)
+/* ====================================================================
+ * 2. TIEN ICH
+ * ================================================================== */
+/* So bit 1 trong x (x 64 bit; gia tri 32 bit cung dung duoc) */
+int dem_bit_1(uint64_t x)
 {
-    return dragon_xcrypt_buffer(key, iv, kind == EVAL_KIND_128 ? 128u : 256u, in, out, n);
+    x = x - ((x >> 1) & 0x5555555555555555ULL);
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (int)((x * 0x0101010101010101ULL) >> 56);
 }
 
-/* 2. TIEN ICH */
-static int popc32(uint32_t x)
+/* So bit khac nhau (khoang cach Hamming) giua hai mang `so_tu` tu 32 bit */
+int dem_bit_khac_nhau(const uint32_t *a, const uint32_t *b, int so_tu)
 {
-    x = x - ((x >> 1) & 0x55555555u);
-    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
-    x = (x + (x >> 4)) & 0x0F0F0F0Fu;
-    return (int)((x * 0x01010101u) >> 24);
-}
-static int popc64(uint64_t x)
-{
-    return popc32((uint32_t)(x >> 32)) + popc32((uint32_t)x);
+    int i, d = 0;
+    for (i = 0; i < so_tu; i++) d += dem_bit_1((uint64_t)(a[i] ^ b[i]));
+    return d;
 }
 
 /* Bo sinh so gia ngau nhien xorshift64*: hat giong co dinh de CHAY LAI RA DUNG SO */
@@ -116,12 +129,34 @@ static void words_to_bytes(const uint32_t *w, int nw, uint8_t *out)
     }
 }
 
-/* Khoang cach Hamming giua hai mang NLFSR 32 tu (1024 bit) */
-static int ham_B(const uint32_t *a, const uint32_t *b)
+/* In mot tieu chi dat / khong dat; tra ve 0 neu dat, 1 neu khong dat (de cong don) */
+static int tieu_chi(int dat, const char *fmt, ...)
 {
-    int i, d = 0;
-    for (i = 0; i < 32; i++) d += popc32(a[i] ^ b[i]);
-    return d;
+    va_list ap;
+    printf("    [%s] ", dat ? "DAT" : "KHONG DAT");
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+    return dat ? 0 : 1;
+}
+
+/* Tao thu muc (va cac thu muc cha) neu chua co; bo qua loi "da ton tai" */
+static void ensure_dir(const char *path)
+{
+    char tmp[512];
+    size_t i, n = strlen(path);
+    if (n == 0 || n >= sizeof tmp) return;
+    memcpy(tmp, path, n + 1);
+    for (i = 1; i <= n; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\\' || tmp[i] == '\0') {
+            char c = tmp[i];
+            tmp[i] = '\0';
+            if (!(i == 2 && tmp[1] == ':'))       /* bo qua "C:" cua duong dan Windows */
+                EVAL_MKDIR(tmp);
+            tmp[i] = c;
+        }
+    }
 }
 
 /* Mo file csv trong thu muc dir; tra ve NULL (va canh bao) neu khong mo duoc */
@@ -135,13 +170,13 @@ static FILE *open_csv(const char *dir, const char *name)
     return f;
 }
 
-/* 
+/* ====================================================================
  * 3. BAN SAO PHA KHOI TAO CO "CHUP ANH" SAU TUNG VONG
  *    Viet doc lap tu dac ta Dragon (nap W0..W7 roi 16 vong F), luu lai (B[0..31], M)
  *    truoc vong 1 va sau moi vong 1..16.  eval_selfcheck() chung minh ban sao nay
  *    == init_key() cua nhom == test vector chinh thuc.
  *    W0..W7 la W[0..3], W[4..7], ..., W[28..31] (moi W = 4 tu 32 bit, W[0] la tu cao nhat).
- **/
+ * ================================================================== */
 static void swap_half4(uint32_t out[4], const uint32_t in[4])   /* k' : doi cho hai nua 64 bit */
 {
     out[0] = in[2]; out[1] = in[3]; out[2] = in[0]; out[3] = in[1];
@@ -188,7 +223,7 @@ static void init_trace(int kind, const uint32_t *key, const uint32_t *iv, eval_s
             A[j] = W[j] ^ W[24 + j] ^ W[28 + j];
         A[4] = (uint32_t)(M >> 32);               /* e||f = M */
         A[5] = (uint32_t)M;
-        team_F(A);
+        dragon_F(&A[0], &A[1], &A[2], &A[3], &A[4], &A[5]);
         for (j = 0; j < 4; j++)                   /* W0 moi = F(...) ^ W4 (W4 cu, truoc khi dich) */
             nw[j] = A[j] ^ W[16 + j];
         memmove(W + 4, W, 28 * sizeof(uint32_t)); /* Wi <- W(i-1), i = 7..1 */
@@ -206,7 +241,7 @@ static void eval_next(eval_state *s, uint64_t *z)
     A[0] = s->B[0];  A[1] = s->B[9];  A[2] = s->B[16];  A[3] = s->B[19];
     A[4] = s->B[30] ^ (uint32_t)(s->M >> 32);
     A[5] = s->B[31] ^ (uint32_t)s->M;
-    team_F(A);
+    dragon_F(&A[0], &A[1], &A[2], &A[3], &A[4], &A[5]);
     for (i = 31; i >= 2; i--) s->B[i] = s->B[i - 2];
     s->B[0] = A[1];
     s->B[1] = A[2];
@@ -214,7 +249,9 @@ static void eval_next(eval_state *s, uint64_t *z)
     *z = ((uint64_t)A[0] << 32) | A[4];
 }
 
-/* 4. TU KIEM TRA: ban sao == code cua nhom == test vector chinh thuc */
+/* ====================================================================
+ * 4. TU KIEM TRA: ban sao == code cua nhom == test vector chinh thuc
+ * ================================================================== */
 int eval_selfcheck(void)
 {
     static const uint32_t K128[4] = { 0x00001111u, 0x22223333u, 0x44445555u, 0x66667777u };
@@ -230,20 +267,20 @@ int eval_selfcheck(void)
     int fails = 0, ok, i, t, kind;
 
     /* (a) test vector chinh thuc eSTREAM, tu nhip keystream dau (muc thap: init_key + generate) */
-    team_init(EVAL_KIND_128, K128, K128, &W); team_next(&W, &z);
+    khoi_tao_ctx(EVAL_KIND_128, K128, K128, &W); lay_nhip_keystream(&W, &z);
     ok = (z == 0x99B3AA14B63BD02FULL);
     printf("  [%s] vector eSTREAM 128-bit: nhip keystream dau = 99B3AA14B63BD02F\n", ok ? "PASS" : "FAIL"); fails += !ok;
-    team_init(EVAL_KIND_256, K256, K256, &W); team_next(&W, &z);
+    khoi_tao_ctx(EVAL_KIND_256, K256, K256, &W); lay_nhip_keystream(&W, &z);
     ok = (z == 0xBC020767DC48DAE3ULL);
     printf("  [%s] vector eSTREAM 256-bit: nhip keystream dau = BC020767DC48DAE3\n", ok ? "PASS" : "FAIL"); fails += !ok;
 
     /* (b) cung vector, nhung qua ham muc cao dragon_xcrypt_buffer (kiem tra ca quy uoc byte -> tu 32 bit) */
     memset(zero, 0, sizeof zero);
     words_to_bytes(K128, 4, kb);
-    ok = (team_crypt(EVAL_KIND_128, kb, kb, zero, out, 8) == 0 && memcmp(out, KS128, 8) == 0);
+    ok = (dragon_xcrypt_buffer(kb, kb, 128, zero, out, 8) == 0 && memcmp(out, KS128, 8) == 0);
     printf("  [%s] dragon_xcrypt_buffer 128-bit: ma hoa 8 byte 0 = 99 B3 AA 14 B6 3B D0 2F\n", ok ? "PASS" : "FAIL"); fails += !ok;
     words_to_bytes(K256, 8, kb);
-    ok = (team_crypt(EVAL_KIND_256, kb, kb, zero, out, 8) == 0 && memcmp(out, KS256, 8) == 0);
+    ok = (dragon_xcrypt_buffer(kb, kb, 256, zero, out, 8) == 0 && memcmp(out, KS256, 8) == 0);
     printf("  [%s] dragon_xcrypt_buffer 256-bit: ma hoa 8 byte 0 = BC 02 07 67 DC 48 DA E3\n", ok ? "PASS" : "FAIL"); fails += !ok;
 
     /* (c) ban sao khoi tao (B va M) == code cua nhom tren du lieu ngau nhien, roi 4 nhip keystream */
@@ -253,13 +290,13 @@ int eval_selfcheck(void)
         kind = (t & 1) ? EVAL_KIND_256 : EVAL_KIND_128;
         rng_words32(key, 4); rng_words32(iv, 4);
         init_trace(kind, key, iv, snap);
-        team_init(kind, key, iv, &W);
+        khoi_tao_ctx(kind, key, iv, &W);
         if (memcmp(snap[EVAL_INIT_ROUNDS].B, W.B, sizeof W.B) != 0) ok = 0;
-        if (snap[EVAL_INIT_ROUNDS].M != team_M(&W)) ok = 0;
+        if (snap[EVAL_INIT_ROUNDS].M != eval_M(&W)) ok = 0;
         s = snap[EVAL_INIT_ROUNDS];
         for (i = 0; i < 4 && ok; i++) {
             eval_next(&s, &z);
-            team_next(&W, &z2);
+            lay_nhip_keystream(&W, &z2);
             if (z != z2) ok = 0;
         }
     }
@@ -272,27 +309,54 @@ int eval_selfcheck(void)
         uint32_t key2[8];
         memcpy(key2, key, sizeof key2); flip_bit(key2, 127);
         init_trace(EVAL_KIND_128, key, iv, a); init_trace(EVAL_KIND_128, key2, iv, b);
-        ok = (ham_B(a[0].B, b[0].B) == 6);
+        ok = (dem_bit_khac_nhau(a[0].B, b[0].B, 32) == 6);
         printf("  [%s] 128-bit: dao 1 bit key -> trang thai ban dau khac dung 6 bit (key co mat trong 6/8 tu W)\n", ok ? "PASS" : "FAIL"); fails += !ok;
         memcpy(key2, key, sizeof key2); flip_bit(key2, 255);
         init_trace(EVAL_KIND_256, key, iv, a); init_trace(EVAL_KIND_256, key2, iv, b);
-        ok = (ham_B(a[0].B, b[0].B) == 3);
+        ok = (dem_bit_khac_nhau(a[0].B, b[0].B, 32) == 3);
         printf("  [%s] 256-bit: dao 1 bit key -> trang thai ban dau khac dung 3 bit (key co mat trong 3/8 tu W)\n", ok ? "PASS" : "FAIL"); fails += !ok;
+    }
+
+    /* (e) ham dem bit va ham thong ke, doi chieu voi gia tri biet truoc (NIST SP 800-22, scipy) */
+    {
+        static const uint32_t A1[2] = { 0xF0F0F0F0u, 0x00000001u }, A2[2] = { 0x0F0F0F0Fu, 0x00000001u };
+        static const struct { double x; int k; double p; } CH[] = {
+            { 200.0, 255, 9.954254445419519e-01 }, { 255.0, 255, 4.882225217704064e-01 },
+            { 260.0, 255, 4.015059256961979e-01 }, { 288.49, 255, 7.327617105306561e-02 },
+            { 330.0, 255, 1.067320119612161e-03 }, { 400.0, 255, 1.660002524412340e-08 },
+            { 3.841459, 1, 4.999999465319563e-02 }, { 7.814728, 3, 4.999999783196615e-02 },
+            { 1.0, 10, 9.998278843700441e-01 } };
+        double maxerr = 0;
+        size_t j;
+        ok = dem_bit_1(0) == 0 && dem_bit_1(0xFFFFFFFFFFFFFFFFULL) == 64 && dem_bit_1(0x8000000000000001ULL) == 2
+             && dem_bit_1(0xF0F0u) == 8 && dem_bit_khac_nhau(A1, A2, 2) == 32;
+        printf("  [%s] dem_bit_1 va dem_bit_khac_nhau cho dung tren cac gia tri biet truoc\n", ok ? "PASS" : "FAIL"); fails += !ok;
+        ok = fabs(eval_erfc_p_monobit(42, 100) - 0.109598583399116) < 1e-9;
+        printf("  [%s] Monobit: vi du cua NIST SP 800-22 (n = 100, 42 bit 1) cho p = 0.109599\n", ok ? "PASS" : "FAIL"); fails += !ok;
+        for (j = 0; j < sizeof CH / sizeof CH[0]; j++) {
+            double e = fabs(eval_chi2_pvalue(CH[j].x, CH[j].k) - CH[j].p) / CH[j].p;
+            if (e > maxerr) maxerr = e;
+        }
+        ok = maxerr < 1e-8;
+        printf("  [%s] Chi-binh-phuong: p-value khop scipy tren %u diem (sai so tuong doi lon nhat %.1e)\n",
+               ok ? "PASS" : "FAIL", (unsigned)(sizeof CH / sizeof CH[0]), maxerr); fails += !ok;
     }
     return fails;
 }
 
-/* 5. THI NGHIEM 1 - HIEU UNG THAC DO (AVALANCHE) */
+/* ====================================================================
+ * 5. THI NGHIEM 1 - HIEU UNG THAC DO (AVALANCHE)
+ * ================================================================== */
 #define KS_BLOCKS      16          /* 16 nhip x 64 bit = 1024 bit keystream     */
 #define KS_COMPARE     1000        /* chi so sanh 1000 bit dau tien             */
 
 /* Sinh 16 nhip keystream tu khoa (qua code cua nhom) */
-static void team_keystream16(int kind, const uint32_t *key, const uint32_t *iv, uint64_t z[KS_BLOCKS])
+static void sinh_keystream16(int kind, const uint32_t *key, const uint32_t *iv, uint64_t z[KS_BLOCKS])
 {
     Dragon_Ctx W;
     int i;
-    team_init(kind, key, iv, &W);
-    for (i = 0; i < KS_BLOCKS; i++) team_next(&W, &z[i]);
+    khoi_tao_ctx(kind, key, iv, &W);
+    for (i = 0; i < KS_BLOCKS; i++) lay_nhip_keystream(&W, &z[i]);
 }
 
 /* So bit khac nhau trong 1000 bit dau. Thu tu bit: bit cao nhat cua z[0] la bit so 1.
@@ -300,8 +364,8 @@ static void team_keystream16(int kind, const uint32_t *key, const uint32_t *iv, 
 static int ks_diff_1000(const uint64_t *z1, const uint64_t *z2)
 {
     int i, d = 0;
-    for (i = 0; i < 15; i++) d += popc64(z1[i] ^ z2[i]);
-    d += popc64((z1[15] ^ z2[15]) >> 24);          /* 64 - 24 = 40 bit cao */
+    for (i = 0; i < 15; i++) d += dem_bit_1(z1[i] ^ z2[i]);
+    d += dem_bit_1((z1[15] ^ z2[15]) >> 24);          /* 64 - 24 = 40 bit cao */
     return d;
 }
 
@@ -323,8 +387,8 @@ void eval_exp1_single(int kind, FILE *csv)
 
     init_trace(kind, key1, iv, s1);
     init_trace(kind, key2, iv, s2);
-    team_keystream16(kind, key1, iv, z1);
-    team_keystream16(kind, key2, iv, z2);
+    sinh_keystream16(kind, key1, iv, z1);
+    sinh_keystream16(kind, key2, iv, z2);
     dk = ks_diff_1000(z1, z2);
 
     printf("\n--- Thi nghiem 1a: %s, mot cap khoa cu the ---\n", name_of(kind));
@@ -336,15 +400,15 @@ void eval_exp1_single(int kind, FILE *csv)
     printf("  -----+----------------------------------+---------+-----------------------\n");
     if (csv && ftell(csv) == 0) fprintf(csv, "kind,round,hamming_B,pct_B,hamming_M,pct_M\n");
     for (r = 0; r <= EVAL_INIT_ROUNDS; r++) {
-        int dB = ham_B(s1[r].B, s2[r].B);
-        int dM = popc64(s1[r].M ^ s2[r].M);
+        int dB = dem_bit_khac_nhau(s1[r].B, s2[r].B, 32);
+        int dM = dem_bit_1(s1[r].M ^ s2[r].M);
         printf("  %4d | %32d | %7.2f | %21d\n", r, dB, 100.0 * dB / 1024.0, dM);
         if (csv) fprintf(csv, "%d,%d,%d,%.4f,%d,%.4f\n", nb, r, dB, 100.0 * dB / 1024.0, dM, 100.0 * dM / 64.0);
     }
     printf("  Keystream: %d / %d bit dau tien khac nhau (%.1f%%)\n", dk, KS_COMPARE, 100.0 * dk / KS_COMPARE);
 }
 
-void eval_exp1_stats(int kind, int trials, FILE *csv_rounds, FILE *csv_summary)
+int eval_exp1_stats(int kind, int target, int trials, FILE *csv_rounds, FILE *csv_summary)
 {
     enum { R = EVAL_INIT_ROUNDS + 1 };
     double sum[R], sumsq[R], sumM[R];
@@ -353,28 +417,31 @@ void eval_exp1_stats(int kind, int trials, FILE *csv_rounds, FILE *csv_summary)
     int ks_min = 1 << 30, ks_max = -1;
     int nb = bits_of(kind), nw = words_of(kind), t, p, r;
     long long n = 0;
-    uint32_t key[8], key2[8], iv[8];
+    uint32_t key[8], key2[8], iv[8], iv2[8];
     uint64_t zb[KS_BLOCKS], z2[KS_BLOCKS];
     eval_state sb[R], s2[R];
     double pmin_ks = 1e9, pmax_ks = -1, pmin_b = 1e9, pmax_b = -1;
+    int fails = 0;
+    const char *doi = (target == EVAL_FLIP_KEY) ? "key" : "IV";
 
     for (r = 0; r < R; r++) { sum[r] = sumsq[r] = sumM[r] = 0; mn[r] = 1 << 30; mx[r] = -1; }
     for (p = 0; p < 256; p++) pos_ks[p] = pos_b16[p] = 0;
-    rng_seed(20260101u + (uint64_t)kind);
+    rng_seed(20260101u + (uint64_t)kind + (target == EVAL_FLIP_KEY ? 0u : 1000u));   /* hat giong rieng cho thi nghiem IV */
 
     for (t = 0; t < trials; t++) {
         rng_words32(key, 4); rng_words32(iv, 4);       /* 4 so 64 bit = 8 tu 32 bit moi loai (nhu ban truoc) */
         init_trace(kind, key, iv, sb);
-        team_keystream16(kind, key, iv, zb);
+        sinh_keystream16(kind, key, iv, zb);
         for (p = 0; p < nb; p++) {
             int dk;
             memcpy(key2, key, (size_t)nw * sizeof(uint32_t));
-            flip_bit(key2, p);
-            init_trace(kind, key2, iv, s2);
-            team_keystream16(kind, key2, iv, z2);
+            memcpy(iv2,  iv,  (size_t)nw * sizeof(uint32_t));
+            if (target == EVAL_FLIP_KEY) flip_bit(key2, p); else flip_bit(iv2, p);
+            init_trace(kind, key2, iv2, s2);
+            sinh_keystream16(kind, key2, iv2, z2);
             for (r = 0; r < R; r++) {
-                int d = ham_B(sb[r].B, s2[r].B);
-                sum[r] += d; sumsq[r] += (double)d * d; sumM[r] += popc64(sb[r].M ^ s2[r].M);
+                int d = dem_bit_khac_nhau(sb[r].B, s2[r].B, 32);
+                sum[r] += d; sumsq[r] += (double)d * d; sumM[r] += dem_bit_1(sb[r].M ^ s2[r].M);
                 if (d < mn[r]) mn[r] = d;
                 if (d > mx[r]) mx[r] = d;
             }
@@ -383,13 +450,17 @@ void eval_exp1_stats(int kind, int trials, FILE *csv_rounds, FILE *csv_summary)
             if (dk < ks_min) ks_min = dk;
             if (dk > ks_max) ks_max = dk;
             pos_ks[p]  += dk;
-            pos_b16[p] += ham_B(sb[EVAL_INIT_ROUNDS].B, s2[EVAL_INIT_ROUNDS].B);
+            pos_b16[p] += dem_bit_khac_nhau(sb[EVAL_INIT_ROUNDS].B, s2[EVAL_INIT_ROUNDS].B, 32);
             n++;
         }
     }
 
-    printf("\n--- Thi nghiem 1b: %s, thong ke %d cap (key,IV) ngau nhien x %d vi tri bit = %lld lan thu ---\n",
-           name_of(kind), trials, nb, n);
+    if (target == EVAL_FLIP_KEY)
+        printf("\n--- Thi nghiem 1b: %s, thong ke %d cap (key,IV) ngau nhien x %d vi tri bit = %ld lan thu ---\n",
+               name_of(kind), trials, nb, (long)n);
+    else
+        printf("\n--- Thi nghiem 1c (dao bit IV): %s, thong ke %d cap (key,IV) ngau nhien x %d vi tri bit IV = %ld lan thu ---\n",
+               name_of(kind), trials, nb, (long)n);
     printf("  Vong | TB khac (/1024) | do lech chuan |  min |  max |  TB %%  | TB khac M (/64)\n");
     printf("  -----+-----------------+---------------+------+------+--------+----------------\n");
     if (csv_rounds && ftell(csv_rounds) == 0) fprintf(csv_rounds, "kind,round,mean_B,sd_B,min_B,max_B,pct_B,mean_M,pct_M\n");
@@ -410,8 +481,19 @@ void eval_exp1_stats(int kind, int trials, FILE *csv_rounds, FILE *csv_summary)
         }
         printf("  Keystream %d bit dau: TB khac = %.2f (%.2f%%), do lech chuan = %.2f (ly thuyet ngau nhien: %.2f), min = %d, max = %d\n",
                KS_COMPARE, mean, 100.0 * mean / KS_COMPARE, sd, sqrt(KS_COMPARE * 0.25), ks_min, ks_max);
-        printf("  Theo TUNG vi tri bit cua key: TB khac keystream nam trong [%.1f, %.1f]; TB khac B sau vong 16 trong [%.1f, %.1f]\n",
-               pmin_ks, pmax_ks, pmin_b, pmax_b);
+        printf("  Theo TUNG vi tri bit cua %s: TB khac keystream nam trong [%.1f, %.1f]; TB khac B sau vong 16 trong [%.1f, %.1f]\n",
+               doi, pmin_ks, pmax_ks, pmin_b, pmax_b);
+        {   /* tieu chi dat / khong dat */
+            double pct16 = 100.0 * (sum[EVAL_INIT_ROUNDS] / n) / 1024.0, pct9 = 100.0 * (sum[9] / n) / 1024.0;
+            double sd_th = sqrt(KS_COMPARE * 0.25), sd_mean = sd_th / sqrt((double)trials);
+            printf("  Tieu chi (%s, dao 1 bit %s):\n", name_of(kind), doi);
+            fails += tieu_chi(fabs(pct9 - 50.0) <= 1.0, "da bao hoa ~50%% khi toi vong 9: %.2f%% (cho phep 50%% +- 1%%)", pct9);
+            fails += tieu_chi(fabs(pct16 - 50.0) <= 1.0, "B sau vong 16 khac nhau %.2f%% (cho phep 50%% +- 1%%)", pct16);
+            fails += tieu_chi(fabs(100.0 * mean / KS_COMPARE - 50.0) <= 1.0, "keystream %d bit dau khac nhau %.2f%% (cho phep 50%% +- 1%%)", KS_COMPARE, 100.0 * mean / KS_COMPARE);
+            fails += tieu_chi(sd >= 0.9 * sd_th && sd <= 1.1 * sd_th, "do lech chuan keystream %.2f gan ly thuyet %.2f (+-10%%)", sd, sd_th);
+            fails += tieu_chi(pmin_ks >= KS_COMPARE / 2.0 - 5.0 * sd_mean && pmax_ks <= KS_COMPARE / 2.0 + 5.0 * sd_mean,
+                              "moi vi tri bit deu trong 500 +- %.1f (5 do lech chuan cua trung binh)", 5.0 * sd_mean);
+        }
         if (csv_summary) {
             if (ftell(csv_summary) == 0) fprintf(csv_summary, "kind,metric,value\n");
             fprintf(csv_summary, "%d,keystream_bits_compared,%d\n", nb, KS_COMPARE);
@@ -426,9 +508,12 @@ void eval_exp1_stats(int kind, int trials, FILE *csv_rounds, FILE *csv_summary)
             fprintf(csv_summary, "%d,trials,%d\n", nb, trials);
         }
     }
+    return fails;
 }
 
-/* 6. HAM THONG KE: p-value cua Monobit va Chi-binh-phuong */
+/* ====================================================================
+ * 6. HAM THONG KE: p-value cua Monobit va Chi-binh-phuong
+ * ================================================================== */
 double eval_erfc_p_monobit(unsigned long long ones, unsigned long long nbits)
 {
     double S = 2.0 * (double)ones - (double)nbits;      /* tong (+1 cho bit 1, -1 cho bit 0) */
@@ -467,7 +552,9 @@ double eval_chi2_pvalue(double chi2, int dof)
     return (x < a + 1.0) ? 1.0 - igam_series(a, x) : igam_cf(a, x);
 }
 
-/* 7. THI NGHIEM 2 - TINH NGAU NHIEN CO BAN CUA KEYSTREAM */
+/* ====================================================================
+ * 7. THI NGHIEM 2 - TINH NGAU NHIEN CO BAN CUA KEYSTREAM
+ * ================================================================== */
 #define ONE_MIB (1024UL * 1024UL)
 
 typedef struct {
@@ -484,13 +571,13 @@ static void stream_collect(int kind, const uint32_t *key, const uint32_t *iv, si
     size_t blocks = nbytes / 8, b;
     int k;
     memset(st, 0, sizeof *st);
-    team_init(kind, key, iv, &W);
+    khoi_tao_ctx(kind, key, iv, &W);
     for (b = 0; b < blocks; b++) {
-        team_next(&W, &z);
+        lay_nhip_keystream(&W, &z);
         for (k = 0; k < 8; k++) {
             unsigned by = (unsigned)((z >> (56 - 8 * k)) & 0xFFu);
             st->counts[by]++;
-            st->ones += (unsigned long long)popc32(by);
+            st->ones += (unsigned long long)dem_bit_1(by);
         }
     }
     st->nbytes = blocks * 8;
@@ -508,7 +595,7 @@ static double chi2_of(const stream_stats *st)
     return x;
 }
 
-void eval_exp2(int num_keys, FILE *csv_bytes, FILE *csv_many)
+int eval_exp2(int num_keys, FILE *csv_bytes, FILE *csv_many)
 {
     static const uint32_t K128[4] = { 0x00001111u, 0x22223333u, 0x44445555u, 0x66667777u };
     stream_stats st;
@@ -526,10 +613,12 @@ void eval_exp2(int num_keys, FILE *csv_bytes, FILE *csv_many)
     p_chi = eval_chi2_pvalue(chi2, 255);
 
     printf("\n--- Thi nghiem 2a: 1 MiB keystream cua Dragon-128 (key = IV = vector eSTREAM so 1) ---\n");
-    printf("  So bit: %llu   bit 1: %llu (%.4f%%)   bit 0: %llu (%.4f%%)\n",
-           st.nbits, st.ones, 100.0 * st.ones / st.nbits, st.nbits - st.ones, 100.0 * (st.nbits - st.ones) / st.nbits);
-    printf("  Lech so voi ky vong 50%%: %+lld bit (%.2f do lech chuan; 1 do lech chuan = %.1f bit)\n",
-           (long long)st.ones - (long long)(st.nbits / 2),
+    /* In bang %lu/%ld (khong dung %llu/%lld) de chay dung ca voi msvcrt.dll cu cua Windows; cac so deu < 2^31 */
+    printf("  So bit: %lu   bit 1: %lu (%.4f%%)   bit 0: %lu (%.4f%%)\n",
+           (unsigned long)st.nbits, (unsigned long)st.ones, 100.0 * st.ones / st.nbits,
+           (unsigned long)(st.nbits - st.ones), 100.0 * (st.nbits - st.ones) / st.nbits);
+    printf("  Lech so voi ky vong 50%%: %+ld bit (%.2f do lech chuan; 1 do lech chuan = %.1f bit)\n",
+           (long)st.ones - (long)(st.nbits / 2),
            ((double)st.ones - st.nbits / 2.0) / (sqrt((double)st.nbits) / 2.0), sqrt((double)st.nbits) / 2.0);
     printf("  Monobit (NIST): p-value = %.4f   -> %s (nguong 0.01)\n", p_mono, p_mono >= 0.01 ? "DAT" : "KHONG DAT");
 
@@ -539,11 +628,11 @@ void eval_exp2(int num_keys, FILE *csv_bytes, FILE *csv_many)
         if (st.counts[i] < st.counts[imin]) imin = i;
         if (st.counts[i] > st.counts[imax]) imax = i;
         if (fabs(dev) > 3.0 * sigma) over3++;
-        if (csv_bytes) fprintf(csv_bytes, "%d,%02X,%llu,%.1f,%.1f,%.3f\n", i, i, st.counts[i], e, dev, dev / sigma);
+        if (csv_bytes) fprintf(csv_bytes, "%d,%02X,%lu,%.1f,%.1f,%.3f\n", i, i, (unsigned long)st.counts[i], e, dev, dev / sigma);
     }
     printf("  Tan suat 256 gia tri byte: ky vong moi gia tri = %.0f lan, do lech chuan = %.1f\n", e, sigma);
-    printf("    it nhat : 0x%02X xuat hien %llu lan (%+.2f sigma)\n", imin, st.counts[imin], ((double)st.counts[imin] - e) / sigma);
-    printf("    nhieu nhat: 0x%02X xuat hien %llu lan (%+.2f sigma)\n", imax, st.counts[imax], ((double)st.counts[imax] - e) / sigma);
+    printf("    it nhat : 0x%02X xuat hien %lu lan (%+.2f sigma)\n", imin, (unsigned long)st.counts[imin], ((double)st.counts[imin] - e) / sigma);
+    printf("    nhieu nhat: 0x%02X xuat hien %lu lan (%+.2f sigma)\n", imax, (unsigned long)st.counts[imax], ((double)st.counts[imax] - e) / sigma);
     printf("    so byte lech > 3 sigma: %d / 256 (ky vong ngau nhien ~ %.1f)\n", over3, 256 * 0.0027);
     printf("  Chi-binh-phuong (255 bac tu do): chi2 = %.2f (ky vong ~255, do lech chuan ~22.6)   p-value = %.4f   -> %s\n",
            chi2, p_chi, p_chi >= 0.01 ? "DAT" : "KHONG DAT");
@@ -570,9 +659,20 @@ void eval_exp2(int num_keys, FILE *csv_bytes, FILE *csv_many)
     printf("  Chi-binh-phuong: %d / %d khoa khong dat (p < 0.01); p nho nhat = %.4f; p trung binh = %.3f\n",
            fail_chi, num_keys, min_pc, sum_pc / num_keys);
     printf("  Ky vong cua bo sinh ngau nhien ly tuong: ~%.1f khoa khong dat moi phep thu, p trung binh ~ 0.5\n", num_keys * 0.01);
+    {   /* tieu chi dat / khong dat */
+        int limit = (int)ceil(num_keys * 0.01 + 3.0 * sqrt(num_keys * 0.01 * 0.99)), fails = 0;
+        printf("  Tieu chi thi nghiem 2 (muc y nghia 0.01):\n");
+        fails += tieu_chi(p_mono >= 0.01, "2a Monobit 1 MiB: p-value = %.4f >= 0.01", p_mono);
+        fails += tieu_chi(p_chi >= 0.01,  "2a Chi-binh-phuong 1 MiB: p-value = %.4f >= 0.01", p_chi);
+        fails += tieu_chi(fail_mono <= limit, "2b Monobit: %d / %d khoa p < 0.01 (cho phep toi da %d)", fail_mono, num_keys, limit);
+        fails += tieu_chi(fail_chi <= limit,  "2b Chi-binh-phuong: %d / %d khoa p < 0.01 (cho phep toi da %d)", fail_chi, num_keys, limit);
+        return fails;
+    }
 }
 
-/* 8. THI NGHIEM 3 - TAN CONG DUNG LAI IV */
+/* ====================================================================
+ * 8. THI NGHIEM 3 - TAN CONG DUNG LAI IV
+ * ================================================================== */
 static void print_hex_line(const char *label, const uint8_t *d, size_t n)
 {
     size_t i;
@@ -588,7 +688,7 @@ static void print_text(const char *label, const uint8_t *d, size_t n)
     printf("\"\n");
 }
 
-void eval_exp3(void)
+int eval_exp3(void)
 {
     static const uint32_t KW[4] = { 0x00001111u, 0x22223333u, 0x44445555u, 0x66667777u };
     static const char P1S[] = "TAI KHOAN: 0123456789 - MAT KHAU: Dragon@2026";
@@ -600,19 +700,19 @@ void eval_exp3(void)
     const char *crib = "TAI KHOAN: ";           /* ke tan cong doan duoc dau van ban 1 (dinh dang quen thuoc) */
     size_t cl = strlen(crib);
     size_t match = 0, match_other = 0;
-    int err = 0;
+    int err = 0, rec_ok = 0, crib_ok = 0, fails = 0;
 
     memcpy(p1, P1S, n); memcpy(p2, P2S, n);
     words_to_bytes(KW, 4, key);                 /* key = iv = 00 00 11 11 22 22 ... (16 byte) */
     memcpy(iv, key, 16);
     memcpy(iv2, iv, 16); iv2[15] ^= 1;          /* IV khac dung 1 bit (bit cuoi cung) */
 
-    err |= team_crypt(EVAL_KIND_128, key, iv,  p1, c1,  n);   /* C1 = P1 xor KS */
-    err |= team_crypt(EVAL_KIND_128, key, iv,  p2, c2,  n);   /* C2 = P2 xor KS (CUNG key, CUNG IV) */
-    err |= team_crypt(EVAL_KIND_128, key, iv2, p2, c2b, n);   /* doi chung: IV khac 1 bit */
+    err |= dragon_xcrypt_buffer(key, iv,  128, p1, c1,  n);   /* C1 = P1 xor KS */
+    err |= dragon_xcrypt_buffer(key, iv,  128, p2, c2,  n);   /* C2 = P2 xor KS (CUNG key, CUNG IV) */
+    err |= dragon_xcrypt_buffer(key, iv2, 128, p2, c2b, n);   /* doi chung: IV khac 1 bit */
     if (err) {
         printf("\n--- Thi nghiem 3: dragon_xcrypt_buffer tra ve loi (%d). Kiem tra dragon_cipher.c cua nhom. ---\n", err);
-        return;
+        return 1;
     }
     for (i = 0; i < n; i++) { xc[i] = c1[i] ^ c2[i]; xp[i] = p1[i] ^ p2[i]; if (xc[i] == xp[i]) match++; }
 
@@ -629,10 +729,12 @@ void eval_exp3(void)
     printf("\n  Tan cong 1 - biet toan bo P1 (known-plaintext): P2 = C1 xor C2 xor P1\n");
     for (i = 0; i < n; i++) rec[i] = xc[i] ^ p1[i];
     print_text("P2 khoi phuc duoc:", rec, n);
-    printf("  Khoi phuc %s\n", memcmp(rec, p2, n) == 0 ? "DUNG 100%" : "SAI");
+    rec_ok = (memcmp(rec, p2, n) == 0);
+    printf("  Khoi phuc %s\n", rec_ok ? "DUNG 100%" : "SAI");
 
     printf("\n  Tan cong 2 - chi doan duoc %u ky tu dau cua P1 (crib): \"%s\"\n", (unsigned)cl, crib);
     for (i = 0; i < cl; i++) rec[i] = xc[i] ^ (uint8_t)crib[i];
+    crib_ok = (memcmp(rec, P2S, cl) == 0);
     printf("  Lo ra %u ky tu dau cua P2:  \"", (unsigned)cl);
     for (i = 0; i < cl; i++) putchar((rec[i] >= 32 && rec[i] < 127) ? rec[i] : '.');
     printf("\"  (thuc te: \"");
@@ -645,37 +747,58 @@ void eval_exp3(void)
            (unsigned)match_other, (unsigned)n);
     printf("  (ngau nhien thuan tuy chi trung ~%.1f byte) -> khong lo gi, vi keystream khac nhau.\n", n / 256.0);
     printf("  Ket luan: moi cap (Key, IV) chi duoc dung CHO MOT thong diep.\n");
+    printf("  Tieu chi thi nghiem 3:\n");
+    fails += tieu_chi(match == n, "C1 xor C2 trung P1 xor P2 o %u / %u byte (phai la tat ca)", (unsigned)match, (unsigned)n);
+    fails += tieu_chi(rec_ok, "biet P1 thi khoi phuc dung 100%% P2");
+    fails += tieu_chi(crib_ok, "chi doan %u ky tu dau cua P1 van lo dung %u ky tu dau cua P2", (unsigned)cl, (unsigned)cl);
+    fails += tieu_chi(match_other <= 3, "doi 1 bit IV: chi con trung %u / %u byte (ngau nhien ~%.1f, cho phep toi da 3)", (unsigned)match_other, (unsigned)n, n / 256.0);
+    return fails;
 }
 
-/* 9. CHUONG TRINH CHINH (bo qua neu bien dich voi -DCRYPTO_EVAL_NO_MAIN) */
+/* ====================================================================
+ * 9. CHUONG TRINH CHINH (bo qua neu bien dich voi -DCRYPTO_EVAL_NO_MAIN)
+ * ================================================================== */
 #ifndef CRYPTO_EVAL_NO_MAIN
 static void usage(const char *prog)
 {
-    printf("Cach dung: %s [1|2|3|all] [-q] [-o thu_muc_csv]\n", prog);
-    printf("  1: avalanche   2: ngau nhien (monobit, tan suat byte)   3: dung lai IV   all: ca ba (mac dinh)\n");
-    printf("  -q: chay nhanh (it lan thu hon)   -o: thu muc ghi cac file .csv (mac dinh: thu muc hien tai)\n");
+    printf("Cach dung: %s [1|2|3|all] [-q] [-t so_cap_khoa] [-k so_khoa] [-o thu_muc_csv] [-h]\n", prog);
+    printf("  1: avalanche (doi bit key va bit IV)   2: ngau nhien (monobit, tan suat byte)   3: dung lai IV   all: ca ba (mac dinh)\n");
+    printf("  -q: chay nhanh (20 cap khoa, 10 khoa)   -t: so cap (key,IV) cua thi nghiem 1 (mac dinh 300)\n");
+    printf("  -k: so khoa ngau nhien cua thi nghiem 2b (mac dinh 100)   -o: thu muc ghi cac file .csv (tu tao neu chua co; mac dinh: thu muc hien tai)\n");
+    printf("Ma thoat: 0 = dat het; 2 = tu kiem tra that bai (code Dragon sai); 3 = co tieu chi khong dat; 1 = sai tham so\n");
+}
+
+static int doc_so(const char *s, int *out)
+{
+    char *end;
+    long v = strtol(s, &end, 10);
+    if (*s == '\0' || *end != '\0' || v < 1 || v > 100000) return 0;
+    *out = (int)v;
+    return 1;
 }
 
 int main(int argc, char **argv)
 {
-    int mode = 0, quick = 0, i, trials, nkeys;
+    int mode = 0, i, trials = 300, nkeys = 100, bad = 0;
     const char *outdir = ".";
-    FILE *f1, *f2, *f3, *f4, *f5;
+    FILE *f1, *f2, *f3, *f4, *f5, *f6, *f7;
     clock_t t0;
 
     for (i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "-q")) quick = 1;
+        if (!strcmp(argv[i], "-q")) { trials = 20; nkeys = 10; }
+        else if (!strcmp(argv[i], "-t") && i + 1 < argc) { if (!doc_so(argv[++i], &trials)) { usage(argv[0]); return 1; } }
+        else if (!strcmp(argv[i], "-k") && i + 1 < argc) { if (!doc_so(argv[++i], &nkeys))  { usage(argv[0]); return 1; } }
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) outdir = argv[++i];
         else if (!strcmp(argv[i], "1")) mode = 1;
         else if (!strcmp(argv[i], "2")) mode = 2;
         else if (!strcmp(argv[i], "3")) mode = 3;
         else if (!strcmp(argv[i], "all")) mode = 0;
+        else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(argv[0]); return 0; }
         else { usage(argv[0]); return 1; }
     }
-    trials = quick ? 20 : 300;
-    nkeys  = quick ? 10 : 100;
+    ensure_dir(outdir);
 
-    printf("=== Kiem tra truoc khi chay: ban sao khoi tao == code cua nhom == vector eSTREAM ===\n");
+    printf("=== Kiem tra truoc khi chay: ban sao khoi tao == code cua nhom == vector eSTREAM; ham thong ke dung ===\n");
     if (eval_selfcheck() != 0) {
         printf("\nTU KIEM TRA THAT BAI: khong chay thi nghiem. Sua code truoc.\n");
         return 2;
@@ -686,28 +809,35 @@ int main(int argc, char **argv)
         f1 = open_csv(outdir, "avalanche_single.csv");
         f2 = open_csv(outdir, "avalanche_rounds.csv");
         f3 = open_csv(outdir, "avalanche_summary.csv");
+        f6 = open_csv(outdir, "avalanche_iv_rounds.csv");
+        f7 = open_csv(outdir, "avalanche_iv_summary.csv");
         eval_exp1_single(EVAL_KIND_128, f1);
         eval_exp1_single(EVAL_KIND_256, f1);
-        eval_exp1_stats(EVAL_KIND_128, trials, f2, f3);
-        eval_exp1_stats(EVAL_KIND_256, trials, f2, f3);
+        bad += eval_exp1_stats(EVAL_KIND_128, EVAL_FLIP_KEY, trials, f2, f3);
+        bad += eval_exp1_stats(EVAL_KIND_256, EVAL_FLIP_KEY, trials, f2, f3);
+        bad += eval_exp1_stats(EVAL_KIND_128, EVAL_FLIP_IV,  trials, f6, f7);
+        bad += eval_exp1_stats(EVAL_KIND_256, EVAL_FLIP_IV,  trials, f6, f7);
         printf("  (thi nghiem 1 mat %.1f s)\n", (double)(clock() - t0) / CLOCKS_PER_SEC);
         if (f1) fclose(f1);
         if (f2) fclose(f2);
         if (f3) fclose(f3);
+        if (f6) fclose(f6);
+        if (f7) fclose(f7);
     }
     if (mode == 0 || mode == 2) {
         t0 = clock();
         f4 = open_csv(outdir, "byte_frequency.csv");
         f5 = open_csv(outdir, "randomness_many_keys.csv");
-        eval_exp2(nkeys, f4, f5);
+        bad += eval_exp2(nkeys, f4, f5);
         printf("  (thi nghiem 2 mat %.1f s)\n", (double)(clock() - t0) / CLOCKS_PER_SEC);
         if (f4) fclose(f4);
         if (f5) fclose(f5);
     }
-    if (mode == 0 || mode == 3) eval_exp3();
+    if (mode == 0 || mode == 3) bad += eval_exp3();
 
     if (mode == 0 || mode == 1 || mode == 2)
         printf("\nCac file .csv da ghi vao thu muc: %s\n", outdir);
-    return 0;
+    printf("\n=== KET LUAN: %s (%d tieu chi khong dat) ===\n", bad ? "CO TIEU CHI KHONG DAT" : "TAT CA TIEU CHI DAT", bad);
+    return bad ? 3 : 0;
 }
 #endif
