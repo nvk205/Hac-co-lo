@@ -1,35 +1,52 @@
 #ifndef CRYPTO_EVAL_H
 #define CRYPTO_EVAL_H
 
+#include <stdint.h>
 #include <stdio.h>
-#include "dragon.h"
 
-/* Số vòng khởi tạo theo mật mã Dragon */
+/* Loai (kind) */
+#define EVAL_KIND_128 1
+#define EVAL_KIND_256 2
+
+/* Doi bit cua KEY hay cua IV trong thi nghiem 1b / 1c */
+#define EVAL_FLIP_KEY 0
+#define EVAL_FLIP_IV  1
+
+/* So vong cua pha khoi tao Dragon (spec: 16) */
 #define EVAL_INIT_ROUNDS 16
 
-/* Trạng thái: gồm 32 từ B và bộ đếm 64 bit M */
+/* Trang thai Dragon tai mot thoi diem: NLFSR 32 tu 32-bit + bo dem M 64-bit */
 typedef struct {
-    u_int B[32];
-    u64   M;
+    uint32_t B[32];
+    uint64_t M;
 } eval_state;
 
-/* Kiểm tra bản cài đặt có khớp với lõi Dragon và test vector
- * Trả về 0 nếu khớp, khác 0 nếu không khớp */
+/* 0 = ban sao khoi tao trong crypto_eval khop 100% voi code cua nhom va khop
+ * test vector chinh thuc; khac 0 = co khac biet (khong nen tin cac thi nghiem). */
 int eval_selfcheck(void);
 
-/* Thí nghiệm 1a: so sánh 2 khóa khác nhau 1 bit */
+/* Thi nghiem 1a: mot cap khoa cu the (Key_2 = Key_1 dao bit cuoi cung).
+ * Ghi bang theo vong ra csv (co the NULL). */
 void eval_exp1_single(int kind, FILE *csv);
 
-/* Thí nghiệm 1b: Lắp thí nghiệm avalanche với các cặp khóa/IV ngẫu nhiên */
-void eval_exp1_stats(int kind, int trials, FILE *csv_rounds, FILE *csv_summary);
+/* Thi nghiem 1b (target = EVAL_FLIP_KEY) hoac 1c (target = EVAL_FLIP_IV): thong ke tren
+ * `trials` cap (key, iv) ngau nhien, moi lan dao lan luot TUNG bit cua key (hoac cua IV).
+ * csv_rounds / csv_summary co the NULL. Tra ve so tieu chi KHONG dat (0 = dat het). */
+int eval_exp1_stats(int kind, int target, int trials, FILE *csv_rounds, FILE *csv_summary);
 
-/* Thí nghiệm 2: Thống kê keystream 1 MB trên num_keys khóa ngẫu nhiên */
-void eval_exp2(int num_keys, FILE *csv_bytes, FILE *csv_many);
+/* Thi nghiem 2: 1 MiB keystream cua mot khoa, roi lap lai voi `num_keys` khoa
+ * ngau nhien. csv_bytes (256 dong), csv_many (1 dong moi khoa) co the NULL.
+ * Tra ve so tieu chi KHONG dat (0 = dat het). */
+int eval_exp2(int num_keys, FILE *csv_bytes, FILE *csv_many);
 
-/* Thí nghiệm 3: Minh họa tấn công dùng lại IV */
-void eval_exp3(void);
+/* Thi nghiem 3: minh hoa tan cong dung lai IV. Tra ve so tieu chi KHONG dat. */
+int eval_exp3(void);
 
-/* Tính p-value cho kiểm định tàn suất bit và kiểm định chi bình phương */
+/* Ham dem bit (ten theo bang phan cong cua nhom) */
+int dem_bit_1(uint64_t x);                                                     /* so bit 1 trong x       */
+int dem_bit_khac_nhau(const uint32_t *a, const uint32_t *b, int so_tu);        /* khoang cach Hamming    */
+
+/* Ham tien ich thong ke (dung duoc o noi khac, vi du GUI/test) */
 double eval_erfc_p_monobit(unsigned long long ones, unsigned long long nbits);
 double eval_chi2_pvalue(double chi2, int dof);
 
